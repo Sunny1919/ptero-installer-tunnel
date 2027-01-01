@@ -63,6 +63,7 @@ CF_TUNNEL_MODE="${CF_TUNNEL_MODE:-token}"
 CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
 CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-pterodactyl}"
 CF_EDGE_IP_VERSION="${CF_EDGE_IP_VERSION:-6}"
+CF_PROTOCOL="${CF_PROTOCOL:-http2}"
 PANEL_LOCAL_PORT="${PANEL_LOCAL_PORT:-80}"
 PANEL_INSTALLED_CF_TOKEN=false
 
@@ -113,6 +114,7 @@ if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
   fi
   if [ "$CF_TUNNEL_MODE" != "manual" ]; then
     valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION"
+    valid_cf_protocol "$CF_PROTOCOL"
   fi
   if [ "$CF_TUNNEL_MODE" == "token" ] && [ -z "$CF_TUNNEL_TOKEN" ]; then
     error "CF_TUNNEL_TOKEN is required when CF_TUNNEL_MODE=token."
@@ -483,12 +485,15 @@ configure_nginx() {
   sed -i -e "s@<php_socket>@${PHP_SOCKET}@g" "$CONFIG_PATH_AVAIL"/pterodactyl.conf
   sed -i -e "s@<local_port>@${PANEL_LOCAL_PORT}@g" "$CONFIG_PATH_AVAIL"/pterodactyl.conf
 
-  if [ "$PANEL_MAJOR_VERSION" == "2" ]; then
+  if [ "$PANEL_MAJOR_VERSION" == "2" ] && ! grep -qE "location[[:space:]]+\^~[[:space:]]+/assets/" "$CONFIG_PATH_AVAIL"/pterodactyl.conf; then
     # ^~ prevents asset paths from falling through to the PHP handler.
     # shellcheck disable=SC2016
     sed -i '/    location ~ \\.php\$ {/i\
     location ^~ /assets/ {\n\
         location ~ /\\. { deny all; }\n\
+        access_log off;\n\
+        expires 30d;\n\
+        add_header Cache-Control "public, max-age=2592000, immutable";\n\
         try_files $uri =404;\n\
     }\n' "$CONFIG_PATH_AVAIL"/pterodactyl.conf
   fi
@@ -513,12 +518,12 @@ configure_cloudflare_tunnel() {
   case "$CF_TUNNEL_MODE" in
   token)
     install_cloudflared
-    setup_cloudflared_token "$CF_TUNNEL_TOKEN" "$CF_EDGE_IP_VERSION"
+    setup_cloudflared_token "$CF_TUNNEL_TOKEN" "$CF_EDGE_IP_VERSION" "$CF_PROTOCOL"
     PANEL_INSTALLED_CF_TOKEN=true
     ;;
   local)
     install_cloudflared
-    setup_cloudflared_local "$CF_TUNNEL_NAME" "$FQDN" "http://127.0.0.1:$PANEL_LOCAL_PORT" "$CF_EDGE_IP_VERSION"
+    setup_cloudflared_local "$CF_TUNNEL_NAME" "$FQDN" "http://127.0.0.1:$PANEL_LOCAL_PORT" "$CF_EDGE_IP_VERSION" "$CF_PROTOCOL"
     ;;
   manual)
     output "Skipping cloudflared setup (manual mode)."
@@ -542,6 +547,7 @@ perform_install() {
   set_folder_permissions
   insert_cronjob
   install_pteroq
+  configure_php_opcache
   configure_nginx
   [ "$CONFIGURE_LETSENCRYPT" == true ] && letsencrypt
   [ "$CONFIGURE_CF_TUNNEL" == true ] && configure_cloudflare_tunnel
@@ -551,8 +557,8 @@ perform_install() {
     {
       printf 'CONFIGURE_FIREWALL=%s\nCONFIGURE_LETSENCRYPT=%s\nASSUME_SSL=%s\nFQDN=%s\nEMAIL=%s\nPANEL_MAJOR_VERSION=%s\n' \
         "$CONFIGURE_FIREWALL" "$CONFIGURE_LETSENCRYPT" "$ASSUME_SSL" "$FQDN" "$email" "$PANEL_MAJOR_VERSION"
-      printf 'CONFIGURE_CF_TUNNEL=%s\nCF_TUNNEL_MODE=%s\nCF_TUNNEL_NAME=%s\nCF_EDGE_IP_VERSION=%s\nPANEL_LOCAL_PORT=%s\nPANEL_INSTALLED_CF_TOKEN=%s\n' \
-        "$CONFIGURE_CF_TUNNEL" "$CF_TUNNEL_MODE" "$CF_TUNNEL_NAME" "$CF_EDGE_IP_VERSION" "$PANEL_LOCAL_PORT" "$PANEL_INSTALLED_CF_TOKEN"
+      printf 'CONFIGURE_CF_TUNNEL=%s\nCF_TUNNEL_MODE=%s\nCF_TUNNEL_NAME=%s\nCF_EDGE_IP_VERSION=%s\nCF_PROTOCOL=%s\nPANEL_LOCAL_PORT=%s\nPANEL_INSTALLED_CF_TOKEN=%s\n' \
+        "$CONFIGURE_CF_TUNNEL" "$CF_TUNNEL_MODE" "$CF_TUNNEL_NAME" "$CF_EDGE_IP_VERSION" "$CF_PROTOCOL" "$PANEL_LOCAL_PORT" "$PANEL_INSTALLED_CF_TOKEN"
     } >"$INSTALL_SETTINGS"
   fi
 

@@ -57,6 +57,13 @@ valid_cf_edge_ip_version() {
   }
 }
 
+valid_cf_protocol() {
+  [[ "$1" =~ ^(http2|quic|auto)$ ]] || {
+    error "Protocol must be http2, quic, or auto."
+    return 1
+  }
+}
+
 valid_cf_mode() {
   [[ "$1" =~ ^(token|local|manual)$ ]] || {
     error "Cloudflare Tunnel mode must be token, local, or manual."
@@ -124,19 +131,25 @@ install_cloudflared() {
   success "cloudflared installed ($(cloudflared --version 2>&1 | head -n1))!"
 }
 
-# Insert/update --edge-ip-version on cloudflared.service ExecStart so IPv6-only VPS connects cleanly
-configure_cloudflared_service_edge_version() {
+# Insert/update --edge-ip-version and --protocol on cloudflared.service ExecStart.
+# Default protocol is http2 for better stability and throughput on high-latency / NAT VPS routes.
+configure_cloudflared_service_flags() {
   local edge_ver="${1:-6}"
+  local protocol="${2:-http2}"
   local service_file="/etc/systemd/system/cloudflared.service"
 
   [ -f "$service_file" ] || {
-    warning "cloudflared.service not found at $service_file; skipping --edge-ip-version update."
+    warning "cloudflared.service not found at $service_file; skipping flag update."
     return 0
   }
 
-  # Remove any previous --edge-ip-version flag first to keep updates idempotent
+  # Remove previous flags first to keep updates idempotent
   sed -i -E 's/--edge-ip-version[= ][^ ]+ //g' "$service_file"
+  sed -i -E 's/--protocol[= ][^ ]+ //g' "$service_file"
 
+  if [ "$protocol" != "auto" ]; then
+    sed -i -E "s|^(ExecStart=[^ ]+) |\1 --protocol ${protocol} |" "$service_file"
+  fi
   if [ "$edge_ver" != "auto" ]; then
     sed -i -E "s|^(ExecStart=[^ ]+) |\1 --edge-ip-version ${edge_ver} |" "$service_file"
   fi
@@ -144,9 +157,84 @@ configure_cloudflared_service_edge_version() {
   systemctl daemon-reload
 }
 
+# Backwards-compatible wrapper
+configure_cloudflared_service_edge_version() {
+  configure_cloudflared_service_flags "${1:-6}" "${2:-http2}"
+}
+
+# Enable tuned PHP OPcache for faster Pterodactyl Panel response times
+configure_php_opcache() {
+  local ini_path=""
+  case "$OS" in
+  ubuntu | debian)
+    [ -d /etc/php/8.3/fpm/conf.d ] && ini_path="/etc/php/8.3/fpm/conf.d/99-pterodactyl-opcache.ini"
+    ;;
+  rocky | almalinux)
+    [ -d /etc/php.d ] && ini_path="/etc/php.d/99-pterodactyl-opcache.ini"
+    ;;
+  esac
+
+  [ -n "$ini_path" ] || return 0
+
+  output "Tuning PHP OPcache ($ini_path)..."
+  cat >"$ini_path" <<'EOF'
+opcache.enable=1
+opcache.enable_cli=0
+opcache.memory_consumption=128
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=1
+opcache.revalidate_freq=60
+opcache.save_comments=1
+EOF
+
+  case "$OS" in
+  ubuntu | debian)
+    systemctl restart php8.3-fpm >/dev/null 2>&1 || true
+    ;;
+  rocky | almalinux)
+    systemctl restart php-fpm >/dev/null 2>&1 || true
+    ;;
+  esac
+  success "PHP OPcache tuned!"
+}
+
+# Ensure Nginx caches /assets/ at Cloudflare Edge (idempotent)
+ensure_nginx_assets_cache() {
+  local conf=""
+  case "$OS" in
+  ubuntu | debian) conf="/etc/nginx/sites-available/pterodactyl.conf" ;;
+  rocky | almalinux) conf="/etc/nginx/conf.d/pterodactyl.conf" ;;
+  esac
+
+  [ -f "$conf" ] || return 0
+  if grep -qE "location[[:space:]]+\^~[[:space:]]+/assets/" "$conf"; then
+    if ! grep -q "immutable" "$conf"; then
+      sed -i '/location \^~ \/assets\/ {/a\
+        access_log off;\
+        expires 30d;\
+        add_header Cache-Control "public, max-age=2592000, immutable";' "$conf"
+    fi
+  else
+    # shellcheck disable=SC2016
+    sed -i '/    location ~ \\.php\$ {/i\
+    location ^~ /assets/ {\n\
+        location ~ /\\. { deny all; }\n\
+        access_log off;\n\
+        expires 30d;\n\
+        add_header Cache-Control "public, max-age=2592000, immutable";\n\
+        try_files $uri =404;\n\
+    }\n' "$conf"
+  fi
+
+  nginx -t && systemctl reload nginx
+  success "Nginx /assets/ edge caching ensured!"
+}
+
 setup_cloudflared_token() {
   local token="$1"
   local edge_ver="${2:-6}"
+  local protocol="${3:-http2}"
 
   [ -n "$token" ] || {
     error "Cloudflare Tunnel token cannot be empty."
@@ -159,8 +247,8 @@ setup_cloudflared_token() {
     cloudflared service uninstall >/dev/null 2>&1 || true
   fi
 
-  output "Installing cloudflared systemd service with tunnel token..."
-  # On IPv6-only VPS, service install can fail during initial start before --edge-ip-version 6 is added.
+  output "Installing cloudflared systemd service with tunnel token (protocol: $protocol)..."
+  # On IPv6-only VPS, service install can fail during initial start before flags are added.
   cloudflared service install "$token" || true
 
   if [ ! -f /etc/systemd/system/cloudflared.service ]; then
@@ -185,10 +273,10 @@ EOF
     chmod 600 /etc/systemd/system/cloudflared.service
   fi
 
-  configure_cloudflared_service_edge_version "$edge_ver"
+  configure_cloudflared_service_flags "$edge_ver" "$protocol"
   systemctl enable cloudflared >/dev/null 2>&1 || true
   if systemctl restart cloudflared; then
-    success "cloudflared tunnel service is running (edge-ip-version: $edge_ver)!"
+    success "cloudflared tunnel service is running (protocol: $protocol, edge-ip-version: $edge_ver)!"
   else
     warning "cloudflared failed to start immediately. Check logs with: journalctl -u cloudflared -n 50 --no-pager"
   fi
@@ -365,6 +453,7 @@ setup_cloudflared_local() {
   local hostname="$2"
   local service_url="$3"
   local edge_ver="${4:-6}"
+  local protocol="${5:-http2}"
 
   ensure_cloudflared_login
   ensure_cloudflared_tunnel "$tunnel_name" "$edge_ver"
@@ -403,10 +492,10 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
-  configure_cloudflared_service_edge_version "$edge_ver"
+  configure_cloudflared_service_flags "$edge_ver" "$protocol"
   systemctl enable cloudflared >/dev/null 2>&1 || true
   if systemctl restart cloudflared; then
-    success "cloudflared configured for ${hostname} -> ${service_url} (edge-ip-version: $edge_ver)!"
+    success "cloudflared configured for ${hostname} -> ${service_url} (protocol: $protocol, edge-ip-version: $edge_ver)!"
   else
     warning "cloudflared failed to start immediately. Check logs with: journalctl -u cloudflared -n 50 --no-pager"
   fi

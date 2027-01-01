@@ -22,6 +22,10 @@ bash <(curl -s https://raw.githubusercontent.com/Sunny1919/ptero-installer-tunne
 
 ## Tính năng mới so với bản gốc
 
+- **Mặc định dùng `--protocol http2`** cho `cloudflared` (ổn định & nhanh hơn `quic` trên VPS NAT / tuyến quốc tế đường dài như NL ↔ VN), kèm tuỳ chọn đổi sang `quic` hoặc `auto`.
+- **Tối ưu tốc độ sẵn:** tự bật & tinh chỉnh **PHP OPcache** và thêm header `Cache-Control: public, max-age=2592000, immutable` cho `/assets/` trong Nginx để Cloudflare Edge (`colo=SIN`, v.v.) cache file tĩnh tự động.
+- **Upgrade Panel v1 → v2 an toàn:** mục `[3]` trong menu tự backup database (`.sql`), `.env`, thư mục v1 cũ, cài `php8.3-intl` (+ Node.js 22 nếu build từ `2.0-develop`), build v2 ở thư mục song song rồi mới swap, kèm lệnh rollback nếu cần.
+- **Tối ưu hệ thống đã cài sẵn:** mục `[4]` trong menu tự chuyển `cloudflared` sang `http2` + bật OPcache + thêm cache `/assets/` cho Nginx mà không cần cài lại Panel.
 - **Tự động phát hiện VPS không có IPv4** và mặc định cấu hình `--edge-ip-version 6` cho `cloudflared.service`.
 - **Hỗ trợ 3 chế độ Cloudflare Tunnel:**
   1. **Dashboard Tunnel Token (khuyên dùng):** Dán token từ Cloudflare Zero Trust -> tự cài `cloudflared` và bật service systemd với `--edge-ip-version 6` (hoặc `auto`/`4`).

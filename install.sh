@@ -100,14 +100,16 @@ fi
 done=false
 while [ "$done" == false ]; do
   options=(
-    "Install the panel (with Cloudflare Tunnel support)"
-    "Install Wings (with Cloudflare Tunnel support)"
+    "Install the panel (Cloudflare Tunnel + HTTP/2 optimized)"
+    "Install Wings (Cloudflare Tunnel + HTTP/2 optimized)"
     "Install both [0] and [1] on the same machine (wings script runs after panel)"
+    "Upgrade existing Panel from v1 to v2 (automatic backup + parallel build)"
+    "Optimize existing Panel & Cloudflare Tunnel (HTTP/2 + OPcache + /assets/ cache)"
     $'Uninstall panel, wings or cloudflared\n'
 
     "Install panel with canary version of the script (may be broken!)"
     "Install Wings with canary version of the script (may be broken!)"
-    "Install both [4] and [5] on the same machine (wings script runs after panel)"
+    "Install both [6] and [7] on the same machine (wings script runs after panel)"
     "Uninstall panel, wings or cloudflared with canary version of the script (may be broken!)"
   )
 
@@ -115,6 +117,8 @@ while [ "$done" == false ]; do
     "panel"
     "wings"
     "panel;wings"
+    "upgrade_v2"
+    "optimize"
     "uninstall"
 
     "panel_canary"

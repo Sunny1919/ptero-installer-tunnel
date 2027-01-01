@@ -382,6 +382,9 @@ load_install_settings() {
     CF_EDGE_IP_VERSION)
       [[ -z "$value" || "$value" =~ ^(auto|4|6)$ ]] || return 1
       ;;
+    CF_PROTOCOL)
+      [[ -z "$value" || "$value" =~ ^(http2|quic|auto)$ ]] || return 1
+      ;;
     PANEL_LOCAL_PORT | WINGS_LOCAL_PORT)
       [ -z "$value" ] || valid_cf_port "$value" || return 1
       ;;

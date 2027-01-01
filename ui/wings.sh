@@ -58,6 +58,7 @@ export CF_TUNNEL_MODE="token"
 export CF_TUNNEL_TOKEN=""
 export CF_TUNNEL_NAME=""
 export CF_EDGE_IP_VERSION="6"
+export CF_PROTOCOL="http2"
 export WINGS_LOCAL_PORT="8080"
 export WINGS_FQDN=""
 export PANEL_INSTALLED_CF_TOKEN=false
@@ -168,6 +169,12 @@ ask_wings_cloudflare_tunnel() {
         read -r edge_input
         CF_EDGE_IP_VERSION="${edge_input:-$default_edge}"
         valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION" && break
+      done
+      while true; do
+        echo -n "* cloudflared --protocol (http2 recommended, quic, or auto) [http2]: "
+        read -r proto_input
+        CF_PROTOCOL="${proto_input:-http2}"
+        valid_cf_protocol "$CF_PROTOCOL" && break
       done
     fi
 

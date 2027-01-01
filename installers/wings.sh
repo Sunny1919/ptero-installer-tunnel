@@ -57,6 +57,7 @@ CF_TUNNEL_MODE="${CF_TUNNEL_MODE:-token}"
 CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
 CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-pterodactyl}"
 CF_EDGE_IP_VERSION="${CF_EDGE_IP_VERSION:-6}"
+CF_PROTOCOL="${CF_PROTOCOL:-http2}"
 WINGS_LOCAL_PORT="${WINGS_LOCAL_PORT:-8080}"
 WINGS_FQDN="${WINGS_FQDN:-$FQDN}"
 PANEL_INSTALLED_CF_TOKEN="${PANEL_INSTALLED_CF_TOKEN:-false}"
@@ -83,6 +84,7 @@ if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
   fi
   if [ "$CF_TUNNEL_MODE" != "manual" ]; then
     valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION"
+    valid_cf_protocol "$CF_PROTOCOL"
   fi
   if [ "$CF_TUNNEL_MODE" == "token" ] && [ "$PANEL_INSTALLED_CF_TOKEN" != true ] && [ -z "$CF_TUNNEL_TOKEN" ]; then
     error "CF_TUNNEL_TOKEN is required when CF_TUNNEL_MODE=token."
@@ -255,12 +257,12 @@ configure_cloudflare_tunnel() {
       output "Add Public Hostname https://$WINGS_FQDN -> http://127.0.0.1:$WINGS_LOCAL_PORT in the same tunnel."
     else
       install_cloudflared
-      setup_cloudflared_token "$CF_TUNNEL_TOKEN" "$CF_EDGE_IP_VERSION"
+      setup_cloudflared_token "$CF_TUNNEL_TOKEN" "$CF_EDGE_IP_VERSION" "$CF_PROTOCOL"
     fi
     ;;
   local)
     install_cloudflared
-    setup_cloudflared_local "$CF_TUNNEL_NAME" "$WINGS_FQDN" "http://127.0.0.1:$WINGS_LOCAL_PORT" "$CF_EDGE_IP_VERSION"
+    setup_cloudflared_local "$CF_TUNNEL_NAME" "$WINGS_FQDN" "http://127.0.0.1:$WINGS_LOCAL_PORT" "$CF_EDGE_IP_VERSION" "$CF_PROTOCOL"
     ;;
   manual)
     output "Skipping cloudflared setup (manual mode)."

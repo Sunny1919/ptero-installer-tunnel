@@ -71,6 +71,7 @@ export CF_TUNNEL_MODE="token"
 export CF_TUNNEL_TOKEN=""
 export CF_TUNNEL_NAME=""
 export CF_EDGE_IP_VERSION="6"
+export CF_PROTOCOL="http2"
 export PANEL_LOCAL_PORT="80"
 
 # Firewall
@@ -148,6 +149,12 @@ ask_cloudflare_tunnel() {
       read -r edge_input
       CF_EDGE_IP_VERSION="${edge_input:-$default_edge}"
       valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION" && break
+    done
+    while true; do
+      echo -n "* cloudflared --protocol (http2 recommended, quic, or auto) [http2]: "
+      read -r proto_input
+      CF_PROTOCOL="${proto_input:-http2}"
+      valid_cf_protocol "$CF_PROTOCOL" && break
     done
   fi
 
@@ -335,6 +342,7 @@ summary() {
     output "CF Tunnel mode: $CF_TUNNEL_MODE"
     output "CF local Nginx port: 127.0.0.1:$PANEL_LOCAL_PORT"
     [ "$CF_TUNNEL_MODE" != "manual" ] && output "CF edge-ip-version: $CF_EDGE_IP_VERSION"
+    [ "$CF_TUNNEL_MODE" != "manual" ] && output "CF protocol: $CF_PROTOCOL"
     [ "$CF_TUNNEL_MODE" == "token" ] && output "CF Tunnel token: (censored)"
     [ "$CF_TUNNEL_MODE" == "local" ] && output "CF Tunnel name: $CF_TUNNEL_NAME"
   else
