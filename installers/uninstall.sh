@@ -31,8 +31,13 @@ set -e
 # Check if script is loaded, load if not or fail otherwise.
 fn_exists() { declare -F "$1" >/dev/null; }
 if ! fn_exists lib_loaded; then
-  # shellcheck source=lib/lib.sh
-  source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/lib.sh" ]; then
+    # shellcheck source=lib/lib.sh
+    source "$LOCAL_INSTALL_DIR/lib/lib.sh"
+  else
+    # shellcheck source=lib/lib.sh
+    source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  fi
   ! fn_exists lib_loaded && echo "* ERROR: Could not load lib script" && exit 1
 fi
 
@@ -40,6 +45,7 @@ fi
 
 RM_PANEL="${RM_PANEL:-true}"
 RM_WINGS="${RM_WINGS:-true}"
+RM_CLOUDFLARED="${RM_CLOUDFLARED:-false}"
 
 # ---------- Uninstallation functions ---------- #
 
@@ -225,6 +231,20 @@ rm_certificates() {
 }
 
 
+rm_cloudflared() {
+  output "Removing cloudflared service and config..."
+  if command -v cloudflared >/dev/null 2>&1; then
+    systemctl stop cloudflared >/dev/null 2>&1 || true
+    cloudflared service uninstall >/dev/null 2>&1 || true
+  fi
+  disable_service cloudflared || true
+  rm -f /etc/systemd/system/cloudflared.service /etc/systemd/system/cloudflared-update.service /etc/systemd/system/cloudflared-update.timer
+  rm -rf /etc/cloudflared
+  rm -f /usr/local/bin/ptero-wings-cf
+  systemctl daemon-reload
+  success "Removed cloudflared service and config (package binary kept)."
+}
+
 # --------------- Main functions --------------- #
 
 perform_uninstall() {
@@ -243,6 +263,8 @@ perform_uninstall() {
   [ "$RM_WINGS" == true ] && disable_service wings
   [ "$RM_WINGS" == true ] && rm_docker_containers
   [ "$RM_WINGS" == true ] && rm_wings_files
+  [ "$RM_WINGS" == true ] && rm -f /usr/local/bin/ptero-wings-cf
+  [ "$RM_CLOUDFLARED" == true ] && rm_cloudflared
   rm_certificates
 
   return 0

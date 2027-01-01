@@ -54,7 +54,7 @@ export SUPPORTED=false
 export PANEL_DL_URL="${PANEL_DL_URL:-}"
 export WINGS_DL_BASE_URL="${WINGS_DL_BASE_URL:-}"
 export MARIADB_URL="https://downloads.mariadb.com/MariaDB/mariadb_repo_setup"
-export GITHUB_BASE_URL=${GITHUB_BASE_URL:-"https://raw.githubusercontent.com/pterodactyl-installer/pterodactyl-installer"}
+export GITHUB_BASE_URL=${GITHUB_BASE_URL:-"https://raw.githubusercontent.com/Sunny1919/ptero-installer-tunnel"}
 export GITHUB_URL="$GITHUB_BASE_URL/$GITHUB_SOURCE"
 
 # Colors
@@ -236,23 +236,53 @@ get_latest_versions() {
   esac
 }
 
+fetch_file() {
+  local rel_path="$1"
+  local dest="${2:-}"
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/$rel_path" ]; then
+    if [ -n "$dest" ]; then
+      cp "$LOCAL_INSTALL_DIR/$rel_path" "$dest"
+    else
+      cat "$LOCAL_INSTALL_DIR/$rel_path"
+    fi
+  else
+    if [ -n "$dest" ]; then
+      curl -fsSL -o "$dest" "$GITHUB_URL/$rel_path"
+    else
+      curl -fsSL "$GITHUB_URL/$rel_path"
+    fi
+  fi
+}
+
 update_lib_source() {
   GITHUB_URL="$GITHUB_BASE_URL/$GITHUB_SOURCE"
-  rm -rf /tmp/lib.sh
-  curl -fsSL -o /tmp/lib.sh "$GITHUB_URL"/lib/lib.sh
-  # shellcheck source=lib/lib.sh
-  source /tmp/lib.sh
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/lib.sh" ]; then
+    # shellcheck source=lib/lib.sh
+    source "$LOCAL_INSTALL_DIR/lib/lib.sh"
+    if [ -f "$LOCAL_INSTALL_DIR/lib/cloudflare.sh" ]; then
+      # shellcheck source=lib/cloudflare.sh
+      source "$LOCAL_INSTALL_DIR/lib/cloudflare.sh"
+    fi
+  else
+    rm -rf /tmp/lib.sh /tmp/cloudflare.sh
+    curl -fsSL -o /tmp/lib.sh "$GITHUB_URL"/lib/lib.sh
+    curl -fsSL -o /tmp/cloudflare.sh "$GITHUB_URL"/lib/cloudflare.sh
+    # shellcheck source=lib/lib.sh
+    source /tmp/lib.sh
+    # shellcheck source=lib/cloudflare.sh
+    source /tmp/cloudflare.sh
+  fi
 }
 
 run_installer() {
   local script
-  script=$(curl -fsSL "$GITHUB_URL/installers/$1.sh") || return 1
+  script=$(fetch_file "installers/$1.sh") || return 1
   bash -e -o pipefail -c "$script"
 }
 
 run_ui() {
   local script
-  script=$(curl -fsSL "$GITHUB_URL/ui/$1.sh") || return 1
+  script=$(fetch_file "ui/$1.sh") || return 1
   bash -e -o pipefail -c "$script"
 }
 
@@ -333,20 +363,42 @@ load_install_settings() {
   fi
   local key value
   local seen=" "
-  local count=0
+  local required_count=0
   while IFS='=' read -r key value || [ -n "$key$value" ]; do
     case "$key" in
     CONFIGURE_FIREWALL | CONFIGURE_LETSENCRYPT | ASSUME_SSL)
       [[ "$value" =~ ^(true|false)$ ]] || return 1
+      required_count=$((required_count + 1))
+      ;;
+    CONFIGURE_CF_TUNNEL)
+      [[ "$value" =~ ^(true|false)$ ]] || return 1
+      ;;
+    CF_TUNNEL_MODE)
+      [[ -z "$value" || "$value" =~ ^(token|local|manual)$ ]] || return 1
+      ;;
+    CF_TUNNEL_NAME)
+      [ -z "$value" ] || valid_cf_tunnel_name "$value" || return 1
+      ;;
+    CF_EDGE_IP_VERSION)
+      [[ -z "$value" || "$value" =~ ^(auto|4|6)$ ]] || return 1
+      ;;
+    PANEL_LOCAL_PORT | WINGS_LOCAL_PORT)
+      [ -z "$value" ] || valid_cf_port "$value" || return 1
+      ;;
+    PANEL_INSTALLED_CF_TOKEN)
+      [[ "$value" =~ ^(true|false)$ ]] || return 1
       ;;
     FQDN)
       valid_hostname "$value" || return 1
+      required_count=$((required_count + 1))
       ;;
     EMAIL)
       valid_email "$value" || return 1
+      required_count=$((required_count + 1))
       ;;
     PANEL_MAJOR_VERSION)
       [[ "$value" =~ ^[12]$ ]] || return 1
+      required_count=$((required_count + 1))
       ;;
     *)
       error "Invalid INSTALL_SETTINGS entry."
@@ -358,10 +410,9 @@ load_install_settings() {
       return 1
     fi
     seen+="$key "
-    count=$((count + 1))
     printf -v "$key" '%s' "$value"
   done <"$INSTALL_SETTINGS"
-  if [ "$count" != 6 ]; then
+  if [ "$required_count" != 6 ]; then
     error "INSTALL_SETTINGS is incomplete."
     return 1
   fi
@@ -374,7 +425,7 @@ load_install_settings() {
 
 verify_fqdn() {
   local script
-  script=$(curl -fsSL "$GITHUB_URL/lib/verify-fqdn.sh") || return 1
+  script=$(fetch_file "lib/verify-fqdn.sh") || return 1
   bash -e -o pipefail -c "$script" -- "$1"
 }
 
@@ -841,4 +892,17 @@ if [ "$SUPPORTED" == false ]; then
   output "$OS $OS_VER is not supported"
   error "Unsupported OS"
   exit 1
+fi
+
+# Load Cloudflare Tunnel helpers
+if ! declare -F cloudflare_lib_loaded >/dev/null 2>&1; then
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/cloudflare.sh" ]; then
+    # shellcheck source=lib/cloudflare.sh
+    source "$LOCAL_INSTALL_DIR/lib/cloudflare.sh"
+  elif [ -f /tmp/cloudflare.sh ]; then
+    # shellcheck source=lib/cloudflare.sh
+    source /tmp/cloudflare.sh
+  else
+    curl -fsSL -o /tmp/cloudflare.sh "$GITHUB_URL/lib/cloudflare.sh" && source /tmp/cloudflare.sh
+  fi
 fi

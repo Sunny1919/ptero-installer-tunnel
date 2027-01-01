@@ -4,9 +4,10 @@ set -e -o pipefail
 
 ######################################################################################
 #                                                                                    #
-# Project 'pterodactyl-installer'                                                    #
+# Project 'pterodactyl-installer' (Cloudflare Tunnel Edition)                        #
 #                                                                                    #
-# Copyright (C) 2018 - 2026, Vilhelm Prytz, <vilhelm@prytznet.se>                    #
+# Based on pterodactyl-installer (C) 2018 - 2026, Vilhelm Prytz                      #
+# Modified to support Cloudflare Tunnel (cloudflared) for VPS without public IPv4.   #
 #                                                                                    #
 #   This program is free software: you can redistribute it and/or modify             #
 #   it under the terms of the GNU General Public License as published by             #
@@ -23,16 +24,18 @@ set -e -o pipefail
 #                                                                                    #
 # https://github.com/pterodactyl-installer/pterodactyl-installer/blob/master/LICENSE #
 #                                                                                    #
-# This script is not associated with the official Pterodactyl Project.               #
-# https://github.com/pterodactyl-installer/pterodactyl-installer                     #
-#                                                                                    #
 ######################################################################################
 
 # Check if script is loaded, load if not or fail otherwise.
 fn_exists() { declare -F "$1" >/dev/null; }
 if ! fn_exists lib_loaded; then
-  # shellcheck source=lib/lib.sh
-  source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/lib.sh" ]; then
+    # shellcheck source=lib/lib.sh
+    source "$LOCAL_INSTALL_DIR/lib/lib.sh"
+  else
+    # shellcheck source=lib/lib.sh
+    source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  fi
   ! fn_exists lib_loaded && echo "* ERROR: Could not load lib script" && exit 1
 fi
 
@@ -47,12 +50,21 @@ MYSQL_USER="${MYSQL_USER:-pterodactyl}"
 MYSQL_PASSWORD="${MYSQL_PASSWORD:-$(gen_passwd 64)}"
 
 # Environment
-timezone="${timezone:-Europe/Stockholm}"
+timezone="${timezone:-Asia/Ho_Chi_Minh}"
 telemetry="${telemetry:-true}"
 
 # Assume SSL, will fetch different config if true
 ASSUME_SSL="${ASSUME_SSL:-false}"
 CONFIGURE_LETSENCRYPT="${CONFIGURE_LETSENCRYPT:-false}"
+
+# Cloudflare Tunnel
+CONFIGURE_CF_TUNNEL="${CONFIGURE_CF_TUNNEL:-false}"
+CF_TUNNEL_MODE="${CF_TUNNEL_MODE:-token}"
+CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
+CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-pterodactyl}"
+CF_EDGE_IP_VERSION="${CF_EDGE_IP_VERSION:-6}"
+PANEL_LOCAL_PORT="${PANEL_LOCAL_PORT:-80}"
+PANEL_INSTALLED_CF_TOKEN=false
 
 # Firewall
 CONFIGURE_FIREWALL="${CONFIGURE_FIREWALL:-false}"
@@ -89,6 +101,28 @@ valid_admin_name "$user_firstname"
 valid_admin_name "$user_lastname"
 valid_admin_password "$user_password"
 valid_hostname "$FQDN"
+
+if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+  CONFIGURE_LETSENCRYPT=false
+  ASSUME_SSL=false
+  valid_cf_mode "$CF_TUNNEL_MODE"
+  valid_cf_port "$PANEL_LOCAL_PORT"
+  if is_ip_address "$FQDN" || [ "$FQDN" == localhost ]; then
+    error "Cloudflare Tunnel requires a domain name, not an IP address or localhost."
+    exit 1
+  fi
+  if [ "$CF_TUNNEL_MODE" != "manual" ]; then
+    valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION"
+  fi
+  if [ "$CF_TUNNEL_MODE" == "token" ] && [ -z "$CF_TUNNEL_TOKEN" ]; then
+    error "CF_TUNNEL_TOKEN is required when CF_TUNNEL_MODE=token."
+    exit 1
+  fi
+  if [ "$CF_TUNNEL_MODE" == "local" ]; then
+    valid_cf_tunnel_name "$CF_TUNNEL_NAME"
+  fi
+fi
+
 if [ -d /var/www/pterodactyl ]; then
   error "An existing Panel installation was detected. This script only supports fresh installations."
   output "Upgrade guide: https://docs.pterodactyl.io/v2/upgrading/upgrading-from-v1"
@@ -145,6 +179,7 @@ configure() {
   local app_url="http://$FQDN"
   [ "$ASSUME_SSL" == true ] && app_url="https://$FQDN"
   [ "$CONFIGURE_LETSENCRYPT" == true ] && app_url="https://$FQDN"
+  [ "$CONFIGURE_CF_TUNNEL" == true ] && app_url="https://$FQDN"
 
   # Generate encryption key
   "$PHP_BIN" artisan key:generate --force
@@ -162,6 +197,16 @@ configure() {
     --redis-port="6379" \
     --telemetry="$telemetry" \
     --settings-ui=true
+
+  # Ensure Laravel trusts Cloudflare Tunnel reverse proxy headers (HTTPS & client IP)
+  if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+    if grep -qE '^TRUSTED_PROXIES=' .env; then
+      sed -i 's|^TRUSTED_PROXIES=.*|TRUSTED_PROXIES=*|' .env
+    else
+      printf '\nTRUSTED_PROXIES=*\n' >>.env
+    fi
+    "$PHP_BIN" artisan config:clear
+  fi
 
   # Fill in environment:database credentials automatically
   "$PHP_BIN" artisan p:environment:database \
@@ -188,7 +233,6 @@ configure() {
 
 # set the correct folder permissions depending on OS and webserver
 set_folder_permissions() {
-  # if os is ubuntu or debian, we do this
   case "$OS" in
   debian | ubuntu)
     chown -R www-data:www-data ./*
@@ -221,7 +265,7 @@ insert_cronjob() {
 install_pteroq() {
   output "Installing pteroq service.."
 
-  curl -fsSL -o /etc/systemd/system/pteroq.service "$GITHUB_URL"/configs/pteroq.service
+  fetch_file "configs/pteroq.service" /etc/systemd/system/pteroq.service
   sed -i -e "s@redis-server.service@${CACHE_SERVICE}.service@g" -e "s@/usr/bin/php @$PHP_BIN @g" /etc/systemd/system/pteroq.service
 
   case "$OS" in
@@ -255,49 +299,40 @@ enable_services() {
 }
 
 selinux_allow() {
-  setsebool -P httpd_can_network_connect 1 || true # these commands can fail OK
+  setsebool -P httpd_can_network_connect 1 || true
   setsebool -P httpd_execmem 1 || true
   setsebool -P httpd_unified 1 || true
 }
 
 php_fpm_conf() {
-  curl -fsSL -o /etc/php-fpm.d/www-pterodactyl.conf "$GITHUB_URL"/configs/www-pterodactyl.conf
+  fetch_file "configs/www-pterodactyl.conf" /etc/php-fpm.d/www-pterodactyl.conf
 
   systemctl enable php-fpm
   systemctl start php-fpm
 }
 
 ubuntu_dep() {
-  # Install deps for adding repos
   install_packages "software-properties-common apt-transport-https ca-certificates gnupg"
-
-  # Add Ubuntu universe repo
   add-apt-repository universe -y
   case "$OS_VER_MAJOR" in
   22)
     LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php
     ;;
   26)
-    debian_dep # Sury also provides PHP 8.3 packages for Ubuntu 26.04.
+    debian_dep
     ;;
   esac
 }
 
 debian_dep() {
-  # Install deps for adding repos
   install_packages "dirmngr ca-certificates apt-transport-https lsb-release gnupg"
-
-  # Install PHP 8.3 using sury's repo
   mkdir -p /etc/apt/keyrings
   curl -fsSL https://packages.sury.org/php/apt.gpg | gpg --dearmor --yes -o /etc/apt/keyrings/php.gpg
   echo "deb [signed-by=/etc/apt/keyrings/php.gpg] https://packages.sury.org/php/ $(lsb_release -sc) main" | tee /etc/apt/sources.list.d/php.list
 }
 
 alma_rocky_dep() {
-  # SELinux tools
   install_packages "policycoreutils selinux-policy selinux-policy-targeted epel-release"
-
-  # add remi repo (php8.3)
   if [ "$OS_VER_MAJOR" != "10" ]; then
     install_packages "https://rpms.remirepo.net/enterprise/remi-release-$OS_VER_MAJOR.rpm"
     dnf module enable -y php:remi-8.3
@@ -310,7 +345,6 @@ alma_rocky_dep() {
 dep_install() {
   output "Installing dependencies for $OS $OS_VER..."
 
-  # Update repos before installing
   update_repos
 
   [ "$CONFIGURE_FIREWALL" == true ] && install_firewall && firewall_ports
@@ -328,7 +362,6 @@ dep_install() {
 
     update_repos
 
-    # Install dependencies
     install_packages "php8.3 php8.3-{cli,common,gd,mysql,mbstring,bcmath,xml,fpm,curl,zip,intl} \
       mariadb-common mariadb-server mariadb-client \
       nginx \
@@ -337,12 +370,10 @@ dep_install() {
       git cron"
 
     [ "$CONFIGURE_LETSENCRYPT" == true ] && install_packages "certbot python3-certbot-nginx"
-
     ;;
   rocky | almalinux)
     alma_rocky_dep
 
-    # Install dependencies
     install_packages "php php-{common,fpm,cli,mysqlnd,gd,mbstring,pdo,zip,bcmath,xml,opcache,process,sodium,intl} \
       mariadb mariadb-server \
       nginx \
@@ -352,10 +383,7 @@ dep_install() {
 
     [ "$CONFIGURE_LETSENCRYPT" == true ] && install_packages "certbot python3-certbot-nginx"
 
-    # Allow nginx
     selinux_allow
-
-    # Create config for php fpm
     php_fpm_conf
     ;;
   esac
@@ -381,9 +409,13 @@ dep_install() {
 # --------------- Other functions -------------- #
 
 firewall_ports() {
-  output "Opening ports: 22 (SSH), 80 (HTTP) and 443 (HTTPS)"
-
-  firewall_allow_ports "22 80 443"
+  if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+    output "Opening port: 22 (SSH) - 80/443 stay closed (Cloudflare Tunnel)"
+    firewall_allow_ports "22"
+  else
+    output "Opening ports: 22 (SSH), 80 (HTTP) and 443 (HTTPS)"
+    firewall_allow_ports "22 80 443"
+  fi
 
   success "Firewall ports opened!"
 }
@@ -393,10 +425,8 @@ letsencrypt() {
 
   output "Configuring Let's Encrypt..."
 
-  # Obtain certificate
   certbot --nginx --redirect --no-eff-email --email "$email" -d "$FQDN" || FAILED=true
 
-  # Check if it succeded
   if [ ! -d "/etc/letsencrypt/live/$FQDN/" ] || [ "$FAILED" == true ]; then
     warning "The process of obtaining a Let's Encrypt certificate failed!"
     echo -n "* Still assume SSL? (y/N): "
@@ -424,7 +454,9 @@ letsencrypt() {
 configure_nginx() {
   output "Configuring nginx .."
 
-  if [ "$ASSUME_SSL" == true ] && [ "$CONFIGURE_LETSENCRYPT" == false ]; then
+  if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+    DL_FILE="nginx_cf_tunnel.conf"
+  elif [ "$ASSUME_SSL" == true ] && [ "$CONFIGURE_LETSENCRYPT" == false ]; then
     DL_FILE="nginx_ssl.conf"
   else
     DL_FILE="nginx.conf"
@@ -445,11 +477,12 @@ configure_nginx() {
 
   rm -rf "$CONFIG_PATH_ENABL"/default
 
-  curl -fsSL -o "$CONFIG_PATH_AVAIL"/pterodactyl.conf "$GITHUB_URL"/configs/$DL_FILE
+  fetch_file "configs/$DL_FILE" "$CONFIG_PATH_AVAIL"/pterodactyl.conf
 
   sed -i -e "s@<domain>@${FQDN}@g" "$CONFIG_PATH_AVAIL"/pterodactyl.conf
-
   sed -i -e "s@<php_socket>@${PHP_SOCKET}@g" "$CONFIG_PATH_AVAIL"/pterodactyl.conf
+  sed -i -e "s@<local_port>@${PANEL_LOCAL_PORT}@g" "$CONFIG_PATH_AVAIL"/pterodactyl.conf
+
   if [ "$PANEL_MAJOR_VERSION" == "2" ]; then
     # ^~ prevents asset paths from falling through to the PHP handler.
     # shellcheck disable=SC2016
@@ -466,12 +499,32 @@ configure_nginx() {
     ;;
   esac
 
-  if [ "$ASSUME_SSL" == false ] && [ "$CONFIGURE_LETSENCRYPT" == false ]; then
+  if [ "$CONFIGURE_CF_TUNNEL" == true ] || { [ "$ASSUME_SSL" == false ] && [ "$CONFIGURE_LETSENCRYPT" == false ]; }; then
     nginx -t
     systemctl restart nginx
   fi
 
   success "Nginx configured!"
+}
+
+configure_cloudflare_tunnel() {
+  [ "$CONFIGURE_CF_TUNNEL" == true ] || return 0
+
+  case "$CF_TUNNEL_MODE" in
+  token)
+    install_cloudflared
+    setup_cloudflared_token "$CF_TUNNEL_TOKEN" "$CF_EDGE_IP_VERSION"
+    PANEL_INSTALLED_CF_TOKEN=true
+    ;;
+  local)
+    install_cloudflared
+    setup_cloudflared_local "$CF_TUNNEL_NAME" "$FQDN" "http://127.0.0.1:$PANEL_LOCAL_PORT" "$CF_EDGE_IP_VERSION"
+    ;;
+  manual)
+    output "Skipping cloudflared setup (manual mode)."
+    output "Route https://$FQDN -> http://127.0.0.1:$PANEL_LOCAL_PORT in your existing tunnel."
+    ;;
+  esac
 }
 
 # --------------- Main functions --------------- #
@@ -491,11 +544,16 @@ perform_install() {
   install_pteroq
   configure_nginx
   [ "$CONFIGURE_LETSENCRYPT" == true ] && letsencrypt
+  [ "$CONFIGURE_CF_TUNNEL" == true ] && configure_cloudflare_tunnel
 
   if [ -n "${INSTALL_SETTINGS:-}" ]; then
     check_install_settings
-    printf 'CONFIGURE_FIREWALL=%s\nCONFIGURE_LETSENCRYPT=%s\nASSUME_SSL=%s\nFQDN=%s\nEMAIL=%s\nPANEL_MAJOR_VERSION=%s\n' \
-      "$CONFIGURE_FIREWALL" "$CONFIGURE_LETSENCRYPT" "$ASSUME_SSL" "$FQDN" "$email" "$PANEL_MAJOR_VERSION" >"$INSTALL_SETTINGS"
+    {
+      printf 'CONFIGURE_FIREWALL=%s\nCONFIGURE_LETSENCRYPT=%s\nASSUME_SSL=%s\nFQDN=%s\nEMAIL=%s\nPANEL_MAJOR_VERSION=%s\n' \
+        "$CONFIGURE_FIREWALL" "$CONFIGURE_LETSENCRYPT" "$ASSUME_SSL" "$FQDN" "$email" "$PANEL_MAJOR_VERSION"
+      printf 'CONFIGURE_CF_TUNNEL=%s\nCF_TUNNEL_MODE=%s\nCF_TUNNEL_NAME=%s\nCF_EDGE_IP_VERSION=%s\nPANEL_LOCAL_PORT=%s\nPANEL_INSTALLED_CF_TOKEN=%s\n' \
+        "$CONFIGURE_CF_TUNNEL" "$CF_TUNNEL_MODE" "$CF_TUNNEL_NAME" "$CF_EDGE_IP_VERSION" "$PANEL_LOCAL_PORT" "$PANEL_INSTALLED_CF_TOKEN"
+    } >"$INSTALL_SETTINGS"
   fi
 
   return 0

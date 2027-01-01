@@ -4,9 +4,10 @@ set -e -o pipefail
 
 ######################################################################################
 #                                                                                    #
-# Project 'pterodactyl-installer'                                                    #
+# Project 'pterodactyl-installer' (Cloudflare Tunnel Edition)                        #
 #                                                                                    #
-# Copyright (C) 2018 - 2026, Vilhelm Prytz, <vilhelm@prytznet.se>                    #
+# Based on pterodactyl-installer (C) 2018 - 2026, Vilhelm Prytz                      #
+# Modified to support Cloudflare Tunnel (cloudflared) for VPS without public IPv4.   #
 #                                                                                    #
 #   This program is free software: you can redistribute it and/or modify             #
 #   it under the terms of the GNU General Public License as published by             #
@@ -23,16 +24,18 @@ set -e -o pipefail
 #                                                                                    #
 # https://github.com/pterodactyl-installer/pterodactyl-installer/blob/master/LICENSE #
 #                                                                                    #
-# This script is not associated with the official Pterodactyl Project.               #
-# https://github.com/pterodactyl-installer/pterodactyl-installer                     #
-#                                                                                    #
 ######################################################################################
 
 # Check if script is loaded, load if not or fail otherwise.
 fn_exists() { declare -F "$1" >/dev/null; }
 if ! fn_exists lib_loaded; then
-  # shellcheck source=lib/lib.sh
-  source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/lib.sh" ]; then
+    # shellcheck source=lib/lib.sh
+    source "$LOCAL_INSTALL_DIR/lib/lib.sh"
+  else
+    # shellcheck source=lib/lib.sh
+    source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  fi
   ! fn_exists lib_loaded && echo "* ERROR: Could not load lib script" && exit 1
 fi
 
@@ -49,6 +52,16 @@ export CONFIGURE_LETSENCRYPT=false
 export FQDN=""
 export EMAIL=""
 
+# Cloudflare Tunnel
+export CONFIGURE_CF_TUNNEL=false
+export CF_TUNNEL_MODE="token"
+export CF_TUNNEL_TOKEN=""
+export CF_TUNNEL_NAME=""
+export CF_EDGE_IP_VERSION="6"
+export WINGS_LOCAL_PORT="8080"
+export WINGS_FQDN=""
+export PANEL_INSTALLED_CF_TOKEN=false
+
 # Database host
 export CONFIGURE_DBHOST=false
 export CONFIGURE_DB_FIREWALL=false
@@ -57,7 +70,7 @@ export MYSQL_DBHOST_USER="pterodactyluser"
 export MYSQL_DBHOST_PASSWORD=""
 
 # Read previous choices, made during panel installation, if exists
-if [ -n "${INSTALL_SETTINGS:-}" ]; then
+if [ -n "${INSTALL_SETTINGS:-}" ] && [ -s "${INSTALL_SETTINGS:-}" ]; then
   if ! load_install_settings; then
     error "Invalid INSTALL_SETTINGS file."
     exit 1
@@ -107,12 +120,101 @@ ask_database_firewall() {
   fi
 }
 
+ask_wings_cloudflare_tunnel() {
+  # If Panel already configured Cloudflare Tunnel in the same session, inherit settings
+  if [ -s "${INSTALL_SETTINGS:-}" ] && [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+    output "Inherited Cloudflare Tunnel mode ($CF_TUNNEL_MODE) from Panel installation."
+  else
+    output ""
+    output "Cloudflare Tunnel mode routes Wings Daemon API/WebSocket over HTTPS via cloudflared"
+    output "without public IPv4, Let's Encrypt, or exposing port 8080 directly."
+    echo -n "* Configure Wings for Cloudflare Tunnel? (Y/n): "
+    read -r CF_INPUT
+
+    if [[ -z "$CF_INPUT" ]] || is_yes "$CF_INPUT"; then
+      CONFIGURE_CF_TUNNEL=true
+    else
+      CONFIGURE_CF_TUNNEL=false
+      return 0
+    fi
+
+    local default_edge
+    default_edge=$(default_cf_edge_ip_version)
+    if [ "$default_edge" == "6" ]; then
+      output "No outbound IPv4 detected -> defaulting cloudflared --edge-ip-version to 6."
+    fi
+
+    output ""
+    output "Select Cloudflare Tunnel setup method for Wings:"
+    output "[0] Dashboard Tunnel Token (recommended)"
+    output "[1] Local CLI Login (cloudflared tunnel login + auto DNS + /etc/cloudflared/config.yml)"
+    output "[2] Skip cloudflared setup (already running on this VPS / manual setup)"
+
+    while true; do
+      echo -n "* Input 0-2 [0]: "
+      read -r mode_input
+      mode_input="${mode_input:-0}"
+      case "$mode_input" in
+      0) CF_TUNNEL_MODE="token"; break ;;
+      1) CF_TUNNEL_MODE="local"; break ;;
+      2) CF_TUNNEL_MODE="manual"; break ;;
+      *) error "Invalid option. Enter 0, 1, or 2." ;;
+      esac
+    done
+
+    if [ "$CF_TUNNEL_MODE" != "manual" ]; then
+      while true; do
+        echo -n "* cloudflared --edge-ip-version (6 for IPv6-only, 4 for IPv4, or auto) [$default_edge]: "
+        read -r edge_input
+        CF_EDGE_IP_VERSION="${edge_input:-$default_edge}"
+        valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION" && break
+      done
+    fi
+
+    if [ "$CF_TUNNEL_MODE" == "token" ]; then
+      output ""
+      output "Get your token from Cloudflare Zero Trust -> Networks -> Tunnels."
+      password_input CF_TUNNEL_TOKEN "Paste Cloudflare Tunnel Token: " "Tunnel token cannot be empty"
+    elif [ "$CF_TUNNEL_MODE" == "local" ]; then
+      while true; do
+        required_input CF_TUNNEL_NAME "Cloudflare Tunnel name [pterodactyl]: " "" "pterodactyl"
+        valid_cf_tunnel_name "$CF_TUNNEL_NAME" && break
+      done
+    fi
+  fi
+
+  # Ask Wings subdomain (MUST be different from Panel subdomain!)
+  while true; do
+    echo -n "* Set the FQDN for this Wings node (e.g. node.example.com): "
+    read -r WINGS_FQDN
+    if ! valid_hostname "$WINGS_FQDN"; then
+      continue
+    fi
+    if is_ip_address "$WINGS_FQDN" || [ "$WINGS_FQDN" == localhost ]; then
+      error "Cloudflare Tunnel requires a domain name (e.g. node.example.com), not an IP address or localhost."
+      continue
+    fi
+    WINGS_FQDN="${WINGS_FQDN%.}"
+    if [ -n "$FQDN" ] && [ "$WINGS_FQDN" == "$FQDN" ]; then
+      error "Wings FQDN must be different from the Panel FQDN ($FQDN) when using Cloudflare Tunnel."
+      continue
+    fi
+    break
+  done
+
+  while true; do
+    echo -n "* Local Wings API port for Cloudflare Tunnel [8080]: "
+    read -r wport_input
+    WINGS_LOCAL_PORT="${wport_input:-8080}"
+    valid_cf_port "$WINGS_LOCAL_PORT" && break
+  done
+}
+
 ####################
 ## MAIN FUNCTIONS ##
 ####################
 
 main() {
-  # check if we can detect an already existing installation
   if [ -d "/etc/pterodactyl" ]; then
     warning "The script has detected that you already have Pterodactyl wings on your system! You cannot run the script multiple times, it will fail!"
     echo -e -n "* Are you sure you want to proceed? (y/N): "
@@ -157,12 +259,14 @@ main() {
     password_input MYSQL_DBHOST_PASSWORD "Database host password: " "Password cannot be empty"
   fi
 
-  if [ ! -s "${INSTALL_SETTINGS:-}" ]; then
+  ask_wings_cloudflare_tunnel
+
+  if [ "$CONFIGURE_CF_TUNNEL" == false ] && [ ! -s "${INSTALL_SETTINGS:-}" ]; then
     warning "You cannot use Let's Encrypt with your hostname as an IP address! It must be a FQDN (e.g. node.example.org)."
     ask_letsencrypt
   fi
 
-  if [ "$CONFIGURE_LETSENCRYPT" == true ]; then
+  if [ "$CONFIGURE_CF_TUNNEL" == false ] && [ "$CONFIGURE_LETSENCRYPT" == true ]; then
     while [ "$CONFIGURE_LETSENCRYPT" == true ] && [ -z "$FQDN" ]; do
       echo -n "* Set the FQDN to use for Let's Encrypt (node.example.com): "
       read -r FQDN
@@ -193,7 +297,7 @@ main() {
     done
   fi
 
-  if [ "$CONFIGURE_LETSENCRYPT" == true ] && ! valid_email "$EMAIL"; then
+  if [ "$CONFIGURE_CF_TUNNEL" == false ] && [ "$CONFIGURE_LETSENCRYPT" == true ] && ! valid_email "$EMAIL"; then
     email_input EMAIL "Enter email address for Let's Encrypt: " "Email cannot be empty or invalid"
   fi
 
@@ -213,22 +317,50 @@ function goodbye {
   print_brake 70
   echo "* Wings installation completed"
   echo "*"
-  echo "* To continue, you need to configure Wings to run with your panel"
-  echo "* Please refer to the official guide, $(hyperlink "https://docs.pterodactyl.io/v${PANEL_MAJOR_VERSION:-1}/wings/installing#configuring-wings")"
-  echo "* "
-  echo "* You can either copy the configuration file from the panel manually to /etc/pterodactyl/config.yml"
-  echo "* or, you can use the \"auto deploy\" button from the panel and simply paste the command in this terminal"
-  echo "* "
-  echo "* You can then start Wings manually to verify that it's working"
-  echo "*"
-  echo "* sudo wings"
-  echo "*"
-  echo "* Once you have verified that it is working, use CTRL+C and then start Wings as a service (runs in the background)"
-  echo "*"
-  echo "* systemctl start wings"
+  if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+    echo "* === CLOUDFLARE TUNNEL SETUP FOR WINGS ==="
+    echo "* 1. Create the Node in your Pterodactyl Panel with:"
+    echo "*      FQDN:                 $WINGS_FQDN"
+    echo "*      Communicate Over SSL: Use SSL Connection"
+    echo "*      Behind Proxy:         Behind Proxy"
+    echo "*      Daemon Port:          443"
+    echo "*"
+    if [ "$CF_TUNNEL_MODE" == "token" ]; then
+      echo "* 2. In Cloudflare Zero Trust -> Tunnels, add Public Hostname:"
+      echo "*      Subdomain/Domain: $WINGS_FQDN"
+      echo "*      Service Type:     HTTP"
+      echo "*      Service URL:      127.0.0.1:$WINGS_LOCAL_PORT"
+    elif [ "$CF_TUNNEL_MODE" == "local" ]; then
+      echo "* 2. Ingress added to /etc/cloudflared/config.yml:"
+      echo "*      https://$WINGS_FQDN -> http://127.0.0.1:$WINGS_LOCAL_PORT"
+    else
+      echo "* 2. Point your Cloudflare Tunnel route:"
+      echo "*      https://$WINGS_FQDN -> http://127.0.0.1:$WINGS_LOCAL_PORT"
+    fi
+    echo "*"
+    echo "* 3. Paste /etc/pterodactyl/config.yml from Panel (or run Auto Deploy), then run:"
+    echo "*      ptero-wings-cf $WINGS_LOCAL_PORT"
+    echo "*    This sets api.host=127.0.0.1, api.port=$WINGS_LOCAL_PORT, ssl.enabled=false,"
+    echo "*    trusted_proxies=[127.0.0.1, ::1], and restarts Wings."
+    echo "*"
+    echo -e "* ${COLOR_YELLOW}IMPORTANT${COLOR_NC}: Cloudflare Tunnel (free) only tunnels HTTP/HTTPS/WebSockets"
+    echo "*            (Daemon API, Console, File Manager)."
+    echo "*            Game server TCP/UDP ports & SFTP (2022) require IPv6 direct"
+    echo "*            or a TCP/UDP relay (e.g. Playit.gg, FRP, WireGuard)."
+  else
+    echo "* To continue, you need to configure Wings to run with your panel"
+    echo "* Please refer to the official guide, $(hyperlink "https://docs.pterodactyl.io/v${PANEL_MAJOR_VERSION:-1}/wings/installing#configuring-wings")"
+    echo "* "
+    echo "* You can either copy the configuration file from the panel manually to /etc/pterodactyl/config.yml"
+    echo "* or, you can use the \"auto deploy\" button from the panel and simply paste the command in this terminal"
+    echo "* "
+    echo "* You can then start Wings manually to verify that it's working"
+    echo "* sudo wings"
+    echo "* Once verified, press CTRL+C and run: systemctl start wings"
+    [ "$CONFIGURE_FIREWALL" == false ] && echo -e "* ${COLOR_RED}Note${COLOR_NC}: If you haven't configured your firewall, ports 8080 and 2022 needs to be open."
+  fi
   echo "*"
   echo -e "* ${COLOR_RED}Note${COLOR_NC}: It is recommended to enable swap (for Docker, read more about it in official documentation)."
-  [ "$CONFIGURE_FIREWALL" == false ] && echo -e "* ${COLOR_RED}Note${COLOR_NC}: If you haven't configured your firewall, ports 8080 and 2022 needs to be open."
   print_brake 70
   echo ""
 }

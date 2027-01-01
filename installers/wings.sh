@@ -4,9 +4,10 @@ set -e -o pipefail
 
 ######################################################################################
 #                                                                                    #
-# Project 'pterodactyl-installer'                                                    #
+# Project 'pterodactyl-installer' (Cloudflare Tunnel Edition)                        #
 #                                                                                    #
-# Copyright (C) 2018 - 2026, Vilhelm Prytz, <vilhelm@prytznet.se>                    #
+# Based on pterodactyl-installer (C) 2018 - 2026, Vilhelm Prytz                      #
+# Modified to support Cloudflare Tunnel (cloudflared) for VPS without public IPv4.   #
 #                                                                                    #
 #   This program is free software: you can redistribute it and/or modify             #
 #   it under the terms of the GNU General Public License as published by             #
@@ -23,16 +24,18 @@ set -e -o pipefail
 #                                                                                    #
 # https://github.com/pterodactyl-installer/pterodactyl-installer/blob/master/LICENSE #
 #                                                                                    #
-# This script is not associated with the official Pterodactyl Project.               #
-# https://github.com/pterodactyl-installer/pterodactyl-installer                     #
-#                                                                                    #
 ######################################################################################
 
 # Check if script is loaded, load if not or fail otherwise.
 fn_exists() { declare -F "$1" >/dev/null; }
 if ! fn_exists lib_loaded; then
-  # shellcheck source=lib/lib.sh
-  source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/lib.sh" ]; then
+    # shellcheck source=lib/lib.sh
+    source "$LOCAL_INSTALL_DIR/lib/lib.sh"
+  else
+    # shellcheck source=lib/lib.sh
+    source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  fi
   ! fn_exists lib_loaded && echo "* ERROR: Could not load lib script" && exit 1
 fi
 
@@ -48,6 +51,16 @@ CONFIGURE_LETSENCRYPT="${CONFIGURE_LETSENCRYPT:-false}"
 FQDN="${FQDN:-}"
 EMAIL="${EMAIL:-}"
 
+# Cloudflare Tunnel
+CONFIGURE_CF_TUNNEL="${CONFIGURE_CF_TUNNEL:-false}"
+CF_TUNNEL_MODE="${CF_TUNNEL_MODE:-token}"
+CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
+CF_TUNNEL_NAME="${CF_TUNNEL_NAME:-pterodactyl}"
+CF_EDGE_IP_VERSION="${CF_EDGE_IP_VERSION:-6}"
+WINGS_LOCAL_PORT="${WINGS_LOCAL_PORT:-8080}"
+WINGS_FQDN="${WINGS_FQDN:-$FQDN}"
+PANEL_INSTALLED_CF_TOKEN="${PANEL_INSTALLED_CF_TOKEN:-false}"
+
 # Database host
 CONFIGURE_DBHOST="${CONFIGURE_DBHOST:-false}"
 CONFIGURE_DB_FIREWALL="${CONFIGURE_DB_FIREWALL:-false}"
@@ -58,6 +71,26 @@ MYSQL_DBHOST_PASSWORD="${MYSQL_DBHOST_PASSWORD:-}"
 if [[ $CONFIGURE_DBHOST == true && -z "${MYSQL_DBHOST_PASSWORD}" ]]; then
   error "Mysql database host user password is required"
   exit 1
+fi
+
+if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+  CONFIGURE_LETSENCRYPT=false
+  valid_cf_mode "$CF_TUNNEL_MODE"
+  valid_cf_port "$WINGS_LOCAL_PORT"
+  if [ -z "$WINGS_FQDN" ] || is_ip_address "$WINGS_FQDN" || [ "$WINGS_FQDN" == localhost ]; then
+    error "Cloudflare Tunnel for Wings requires a valid domain name (WINGS_FQDN)."
+    exit 1
+  fi
+  if [ "$CF_TUNNEL_MODE" != "manual" ]; then
+    valid_cf_edge_ip_version "$CF_EDGE_IP_VERSION"
+  fi
+  if [ "$CF_TUNNEL_MODE" == "token" ] && [ "$PANEL_INSTALLED_CF_TOKEN" != true ] && [ -z "$CF_TUNNEL_TOKEN" ]; then
+    error "CF_TUNNEL_TOKEN is required when CF_TUNNEL_MODE=token."
+    exit 1
+  fi
+  if [ "$CF_TUNNEL_MODE" == "local" ]; then
+    valid_cf_tunnel_name "$CF_TUNNEL_NAME"
+  fi
 fi
 
 # ----------- Installation functions ----------- #
@@ -88,7 +121,6 @@ dep_install() {
 
   rocky | almalinux)
     install_packages "dnf-plugins-core"
-    # Podman and its standalone runc conflict with containerd.io's runtime.
     if rpm -q podman >/dev/null 2>&1 || rpm -q runc >/dev/null 2>&1; then
       dnf -y remove podman runc
     fi
@@ -102,19 +134,15 @@ dep_install() {
 
     install_packages "device-mapper-persistent-data lvm2"
     if [ "$OS_VER_MAJOR" == "10" ] && ! modinfo xt_addrtype >/dev/null 2>&1; then
-      # Docker's iptables backend needs the module for the running kernel.
       install_packages "kernel-modules-extra-$(uname -r)"
     fi
     ;;
   esac
 
-  # Update the new repos
   update_repos
 
-  # Install dependencies
   install_packages "docker-ce docker-ce-cli containerd.io"
 
-  # Install mariadb if needed
   [ "$INSTALL_MARIADB" == true ] && install_packages "mariadb-server"
   [ "$CONFIGURE_LETSENCRYPT" == true ] && install_packages "certbot"
 
@@ -137,7 +165,7 @@ ptdl_dl() {
 systemd_file() {
   output "Installing systemd service.."
 
-  curl -fsSL -o /etc/systemd/system/wings.service "$GITHUB_URL"/configs/wings.service
+  fetch_file "configs/wings.service" /etc/systemd/system/wings.service
   systemctl daemon-reload
   systemctl enable wings
 
@@ -145,17 +173,24 @@ systemd_file() {
 }
 
 firewall_ports() {
-  output "Opening port 22 (SSH), 8080 (Wings Port), 2022 (Wings SFTP Port)"
-
-  [ "$CONFIGURE_LETSENCRYPT" == true ] && firewall_allow_ports "80 443"
-  [ "$CONFIGURE_DB_FIREWALL" == true ] && firewall_allow_ports "3306"
-
-  firewall_allow_ports "22"
-  output "Allowed port 22"
-  firewall_allow_ports "8080"
-  output "Allowed port 8080"
-  firewall_allow_ports "2022"
-  output "Allowed port 2022"
+  if [ "$CONFIGURE_CF_TUNNEL" == true ]; then
+    output "Opening port 22 (SSH) and 2022 (SFTP) - 8080 stays closed (Cloudflare Tunnel)"
+    [ "$CONFIGURE_DB_FIREWALL" == true ] && firewall_allow_ports "3306"
+    firewall_allow_ports "22"
+    output "Allowed port 22"
+    firewall_allow_ports "2022"
+    output "Allowed port 2022"
+  else
+    output "Opening port 22 (SSH), 8080 (Wings Port), 2022 (Wings SFTP Port)"
+    [ "$CONFIGURE_LETSENCRYPT" == true ] && firewall_allow_ports "80 443"
+    [ "$CONFIGURE_DB_FIREWALL" == true ] && firewall_allow_ports "3306"
+    firewall_allow_ports "22"
+    output "Allowed port 22"
+    firewall_allow_ports "8080"
+    output "Allowed port 8080"
+    firewall_allow_ports "2022"
+    output "Allowed port 2022"
+  fi
 
   success "Firewall ports opened!"
 }
@@ -170,15 +205,10 @@ letsencrypt() {
     return 0
   fi
 
-  # If user has nginx
   systemctl stop nginx || true
-
-  # Obtain certificate
   certbot certonly --no-eff-email --email "$EMAIL" --standalone -d "$FQDN" || FAILED=true
-
   systemctl start nginx || true
 
-  # Check if it succeded
   if [ ! -d "/etc/letsencrypt/live/$FQDN/" ] || [ "$FAILED" == true ]; then
     warning "The process of obtaining a Let's Encrypt certificate failed!"
   else
@@ -212,6 +242,33 @@ configure_mysql() {
   success "MySQL configured!"
 }
 
+configure_cloudflare_tunnel() {
+  [ "$CONFIGURE_CF_TUNNEL" == true ] || return 0
+
+  install_wings_cf_helper "$WINGS_LOCAL_PORT"
+  output "Installed helper command: /usr/local/bin/ptero-wings-cf"
+
+  case "$CF_TUNNEL_MODE" in
+  token)
+    if [ "$PANEL_INSTALLED_CF_TOKEN" == true ]; then
+      output "cloudflared tunnel service was already installed during Panel setup."
+      output "Add Public Hostname https://$WINGS_FQDN -> http://127.0.0.1:$WINGS_LOCAL_PORT in the same tunnel."
+    else
+      install_cloudflared
+      setup_cloudflared_token "$CF_TUNNEL_TOKEN" "$CF_EDGE_IP_VERSION"
+    fi
+    ;;
+  local)
+    install_cloudflared
+    setup_cloudflared_local "$CF_TUNNEL_NAME" "$WINGS_FQDN" "http://127.0.0.1:$WINGS_LOCAL_PORT" "$CF_EDGE_IP_VERSION"
+    ;;
+  manual)
+    output "Skipping cloudflared setup (manual mode)."
+    output "Route https://$WINGS_FQDN -> http://127.0.0.1:$WINGS_LOCAL_PORT in your existing tunnel."
+    ;;
+  esac
+}
+
 # --------------- Main functions --------------- #
 
 perform_install() {
@@ -222,6 +279,7 @@ perform_install() {
   systemd_file
   [ "$CONFIGURE_DBHOST" == true ] && configure_mysql
   [ "$CONFIGURE_LETSENCRYPT" == true ] && letsencrypt
+  [ "$CONFIGURE_CF_TUNNEL" == true ] && configure_cloudflare_tunnel
 
   return 0
 }

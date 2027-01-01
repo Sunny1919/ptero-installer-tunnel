@@ -4,9 +4,10 @@ set -e
 
 ######################################################################################
 #                                                                                    #
-# Project 'pterodactyl-installer'                                                    #
+# Project 'pterodactyl-installer' (Cloudflare Tunnel Edition)                        #
 #                                                                                    #
-# Copyright (C) 2018 - 2026, Vilhelm Prytz, <vilhelm@prytznet.se>                    #
+# Based on pterodactyl-installer (C) 2018 - 2026, Vilhelm Prytz                      #
+# Modified to support Cloudflare Tunnel (cloudflared) for VPS without public IPv4.   #
 #                                                                                    #
 #   This program is free software: you can redistribute it and/or modify             #
 #   it under the terms of the GNU General Public License as published by             #
@@ -23,16 +24,18 @@ set -e
 #                                                                                    #
 # https://github.com/pterodactyl-installer/pterodactyl-installer/blob/master/LICENSE #
 #                                                                                    #
-# This script is not associated with the official Pterodactyl Project.               #
-# https://github.com/pterodactyl-installer/pterodactyl-installer                     #
-#                                                                                    #
 ######################################################################################
 
 # Check if script is loaded, load if not or fail otherwise.
 fn_exists() { declare -F "$1" >/dev/null; }
 if ! fn_exists lib_loaded; then
-  # shellcheck source=lib/lib.sh
-  source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  if [ -n "${LOCAL_INSTALL_DIR:-}" ] && [ -f "$LOCAL_INSTALL_DIR/lib/lib.sh" ]; then
+    # shellcheck source=lib/lib.sh
+    source "$LOCAL_INSTALL_DIR/lib/lib.sh"
+  else
+    # shellcheck source=lib/lib.sh
+    source /tmp/lib.sh || source <(curl -sSL "$GITHUB_BASE_URL/$GITHUB_SOURCE"/lib/lib.sh)
+  fi
   ! fn_exists lib_loaded && echo "* ERROR: Could not load lib script" && exit 1
 fi
 
@@ -40,6 +43,7 @@ fi
 
 export RM_PANEL=false
 export RM_WINGS=false
+export RM_CLOUDFLARED=false
 
 # --------------- Main functions --------------- #
 
@@ -61,7 +65,14 @@ main() {
     is_yes "$RM_WINGS_INPUT" && RM_WINGS=true
   fi
 
-  if [ "$RM_PANEL" == false ] && [ "$RM_WINGS" == false ]; then
+  if [ -f "/etc/systemd/system/cloudflared.service" ] || [ -d "/etc/cloudflared" ]; then
+    output "Cloudflare Tunnel (cloudflared) service/config has been detected."
+    echo -e -n "* Do you want to remove cloudflared service and /etc/cloudflared? (y/N): "
+    read -r RM_CF_INPUT
+    is_yes "$RM_CF_INPUT" && RM_CLOUDFLARED=true
+  fi
+
+  if [ "$RM_PANEL" == false ] && [ "$RM_WINGS" == false ] && [ "$RM_CLOUDFLARED" == false ]; then
     error "Nothing to uninstall!"
     exit 1
   fi
@@ -83,6 +94,7 @@ summary() {
   print_brake 30
   output "Uninstall panel? $RM_PANEL"
   output "Uninstall wings? $RM_WINGS"
+  output "Uninstall cloudflared? $RM_CLOUDFLARED"
   print_brake 30
 }
 
@@ -90,6 +102,7 @@ goodbye() {
   print_brake 62
   [ "$RM_PANEL" == true ] && output "Panel uninstallation completed"
   [ "$RM_WINGS" == true ] && output "Wings uninstallation completed"
+  [ "$RM_CLOUDFLARED" == true ] && output "cloudflared removal completed"
   output "Thank you for using this script."
   print_brake 62
 }
